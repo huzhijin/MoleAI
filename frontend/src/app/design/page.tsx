@@ -732,20 +732,33 @@ export default function DesignPage() {
 
       /* Step 2: Fetch sequences */
       updateStepStatus("fetch", "running");
-      await api.sequences.fetch(project.id, {
+      const fetchResult = await api.sequences.fetch(project.id, {
         pathogen: form.pathogen.trim(),
         gene: form.gene.trim(),
       });
+      if (fetchResult.fetched_count < 1) {
+        throw new Error(
+          "未从 NCBI 获取到任何序列，请检查病原体/基因名称拼写，优先使用标准学名。"
+        );
+      }
       updateStepStatus("fetch", "done");
 
       /* Step 3: Preprocess */
       updateStepStatus("preprocess", "running");
-      await api.sequences.preprocess(project.id);
+      const preprocessStats = await api.sequences.preprocess(project.id);
+      if (preprocessStats.final_count < 1) {
+        throw new Error(
+          "预处理后没有保留任何有效序列，请放宽过滤条件或更换目标。"
+        );
+      }
       updateStepStatus("preprocess", "done");
 
       /* Step 4: Run AI design */
       updateStepStatus("design", "running");
       const primerSets = await api.design.run(project.id, designParams);
+      if (primerSets.length < 1) {
+        throw new Error("AI 未生成任何引物组合，无法继续后续流程。");
+      }
       updateStepStatus("design", "done");
 
       /* Step 5: Complete */
@@ -821,11 +834,14 @@ export default function DesignPage() {
               <Label htmlFor="pathogen-name">病原体名称</Label>
               <Input
                 id="pathogen-name"
-                placeholder="例如 Aeromonas"
+                placeholder="例如 大肠杆菌 或 Escherichia coli"
                 value={form.pathogen}
                 onChange={(e) => updateForm({ pathogen: e.target.value })}
                 disabled={isWorkflowRunning}
               />
+              <p className="text-xs text-muted-foreground">
+                支持常见中文名自动转换为学名，但更推荐直接填写标准英文学名
+              </p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="gene-name">基因名称</Label>

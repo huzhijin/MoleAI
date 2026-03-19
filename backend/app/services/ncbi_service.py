@@ -8,11 +8,11 @@
 import logging
 import ssl
 import time
-from io import StringIO
 
-from Bio import Entrez, SeqIO
+from Bio import Entrez
 
 from app.config import settings
+from app.services.pathogen_aliases import resolve_pathogen_name
 
 logger = logging.getLogger(__name__)
 
@@ -116,17 +116,41 @@ def _parse_fasta_records(fasta_text: str) -> list[dict[str, str | int]]:
     @returns 序列字典列表
     """
     sequences: list[dict[str, str | int]] = []
-    for record in SeqIO.parse(StringIO(fasta_text), "fasta"):
-        seq_str = str(record.seq)
+
+    def append_record(header: str | None, seq_lines: list[str]) -> None:
+        if not header:
+            return
+
+        sequence = "".join(seq_lines).replace(" ", "").upper()
+        if not sequence:
+            return
+
+        accession = header.split(" ", 1)[0].strip()
         sequences.append(
             {
-                "accession": record.id,
-                "organism": _extract_organism(record.description),
-                "description": record.description,
-                "sequence": seq_str,
-                "length": len(seq_str),
+                "accession": accession,
+                "organism": _extract_organism(header),
+                "description": header,
+                "sequence": sequence,
+                "length": len(sequence),
             }
         )
+
+    current_header: str | None = None
+    current_sequence_lines: list[str] = []
+
+    for raw_line in fasta_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith(">"):
+            append_record(current_header, current_sequence_lines)
+            current_header = line[1:].strip()
+            current_sequence_lines = []
+        else:
+            current_sequence_lines.append(line)
+
+    append_record(current_header, current_sequence_lines)
     return sequences
 
 
@@ -171,7 +195,16 @@ def search_and_fetch(
 
     _configure_entrez()
 
-    term = _build_search_term(pathogen.strip(), gene.strip())
+    raw_pathogen = pathogen.strip()
+    resolved_pathogen, was_mapped = resolve_pathogen_name(raw_pathogen)
+    if was_mapped:
+        logger.info(
+            "病原体名称别名解析成功: input=%s, resolved=%s",
+            raw_pathogen,
+            resolved_pathogen,
+        )
+
+    term = _build_search_term(resolved_pathogen, gene.strip())
     logger.info("开始 NCBI 序列搜索, term=%s, max_results=%d", term, max_results)
 
     id_list = _search_ids(term, max_results)

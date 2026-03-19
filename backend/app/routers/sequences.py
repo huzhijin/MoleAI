@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.project import Project
 from app.models.sequence import Sequence
+from app.services.pathogen_aliases import resolve_pathogen_name
 
 router = APIRouter()
 
@@ -52,12 +53,29 @@ def fetch_sequences(project_id: str, body: dict, db: Session = Depends(get_db)):
     if not pathogen or not gene:
         raise HTTPException(status_code=400, detail="pathogen and gene are required")
 
-    from app.services.ncbi_service import search_and_fetch
-
     try:
+        from app.services.ncbi_service import search_and_fetch
         fetched = search_and_fetch(pathogen, gene, max_results)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"NCBI fetch failed: {e}")
+
+    if not fetched:
+        _resolved_pathogen, was_mapped = resolve_pathogen_name(pathogen)
+        if any("\u4e00" <= char <= "\u9fff" for char in pathogen) and not was_mapped:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f'暂不支持自动识别中文病原体名 "{pathogen}"。'
+                    "请改用该病原体的标准英文学名后重试。"
+                ),
+            )
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f'NCBI 未找到 "{pathogen}" 的 "{gene}" 序列。'
+                "请检查病原体/基因名称拼写；系统支持部分常见中文名，但更推荐标准学名。"
+            ),
+        )
 
     saved = []
     for item in fetched:
@@ -90,7 +108,10 @@ def fetch_sequences(project_id: str, body: dict, db: Session = Depends(get_db)):
 def preprocess_sequences(project_id: str, body: dict, db: Session = Depends(get_db)):
     seqs = db.query(Sequence).filter(Sequence.project_id == project_id).all()
     if not seqs:
-        raise HTTPException(status_code=404, detail="No sequences found")
+        raise HTTPException(
+            status_code=422,
+            detail="项目中暂无可预处理的序列，请先成功获取序列。",
+        )
 
     seq_dicts = [
         {

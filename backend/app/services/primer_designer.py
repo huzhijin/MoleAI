@@ -6,6 +6,7 @@
 """
 import json
 import logging
+import re
 from typing import Final
 
 from app.services.llm_client import LlmResponse, chat_completion
@@ -42,6 +43,15 @@ DEGENERATE_GC_FRACTION: Final[dict[str, float]] = {
     "D": 1 / 3, "H": 1 / 3,
     "N": 0.5,
 }
+
+DESIGN_COLLECTION_KEYS: Final[tuple[str, ...]] = (
+    "designs",
+    "primer_sets",
+    "primer_probe_sets",
+    "primer_designs",
+    "results",
+    "data",
+)
 
 
 def _build_tool_definition() -> dict[str, object]:
@@ -244,11 +254,13 @@ def _build_json_output_instructions(gene: str, num_sets: int) -> str:
         f"- Design rationale explaining why this region and these oligos "
         f"were chosen\n"
         f"- Quality score (0.0 to 1.0)\n\n"
-        f"Return your results as a JSON array. Each element must have these keys:\n"
+        f"Return your results as a JSON object with a top-level key named "
+        f"\"designs\", whose value is an array. Each element must have these "
+        f"keys:\n"
         f"name, forward_primer_name, forward_primer_seq, reverse_primer_name, "
         f"reverse_primer_seq, probe_name, probe_seq, probe_label, "
         f"amplicon_length (integer), design_rationale, score (float 0-1).\n\n"
-        f"Output ONLY the JSON array, no other text before or after it."
+        f"Output ONLY the JSON object, no other text before or after it."
     )
 
 
@@ -358,6 +370,120 @@ def _clamp_score(raw_score: object) -> float:
     return round(max(0.0, min(1.0, score)), 3)
 
 
+def _extract_balanced_json_block(
+    text: str,
+    opener: str,
+    closer: str,
+) -> str | None:
+    """从文本中提取首个括号平衡的 JSON 片段"""
+    start = text.find(opener)
+    if start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escaped = False
+
+    for idx in range(start, len(text)):
+        char = text[idx]
+
+        if escaped:
+            escaped = False
+            continue
+
+        if in_string:
+            if char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+            continue
+
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return text[start:idx + 1]
+
+    return None
+
+
+def _extract_designs_from_payload(payload: object) -> list[dict[str, object]] | None:
+    """从多种 JSON 结构中抽取设计列表"""
+    if isinstance(payload, list):
+        if payload and all(isinstance(item, dict) for item in payload):
+            return [dict(item) for item in payload]
+        return None
+
+    if isinstance(payload, dict):
+        required = {"forward_primer_seq", "reverse_primer_seq", "probe_seq"}
+        if required.issubset(payload):
+            return [payload]
+
+        for key in DESIGN_COLLECTION_KEYS:
+            extracted = _extract_designs_from_payload(payload.get(key))
+            if extracted:
+                return extracted
+
+        for value in payload.values():
+            extracted = _extract_designs_from_payload(value)
+            if extracted:
+                return extracted
+
+    return None
+
+
+def _parse_designs_from_text(text: str) -> list[dict[str, object]]:
+    """从 LLM 文本响应中提取设计 JSON"""
+    normalized = text.strip()
+    if not normalized:
+        raise ValueError("LLM 返回内容为空")
+
+    normalized = re.sub(r"```(?:json)?", "", normalized, flags=re.IGNORECASE)
+    normalized = normalized.replace("```", "").strip()
+
+    candidates = [normalized]
+    for opener, closer in (("[", "]"), ("{", "}")):
+        block = _extract_balanced_json_block(normalized, opener, closer)
+        if block and block not in candidates:
+            candidates.append(block)
+
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+
+        extracted = _extract_designs_from_payload(parsed)
+        if extracted:
+            logger.info("从文本响应中成功提取 %d 套引物方案", len(extracted))
+            return extracted
+
+    array_start = normalized.find("[")
+    if array_start != -1:
+        truncated = normalized[array_start:]
+        open_braces = truncated.count("{") - truncated.count("}")
+        repaired = truncated + "}" * max(open_braces, 0)
+        if not repaired.endswith("]"):
+            repaired += "]"
+        try:
+            parsed = json.loads(repaired)
+        except json.JSONDecodeError:
+            parsed = None
+        extracted = _extract_designs_from_payload(parsed)
+        if extracted:
+            logger.warning("LLM 返回被截断, 已恢复 %d 套完整方案", len(extracted))
+            return extracted
+
+    raise ValueError(
+        f"LLM 未返回可解析的引物设计 JSON，响应前300字符: {normalized[:300]}"
+    )
+
+
 def _extract_tool_results(response: LlmResponse) -> list[dict[str, object]]:
     """
     从统一 LLM 响应中提取 tool_use 调用的结构化结果
@@ -383,19 +509,7 @@ def _parse_text_fallback(response: LlmResponse) -> list[dict[str, object]]:
     @returns 引物设计方案列表
     @raises ValueError 无法从文本中解析设计方案时抛出
     """
-    text = response.text
-    if text:
-        json_start = text.find("[")
-        json_end = text.rfind("]")
-        if json_start != -1 and json_end != -1:
-            try:
-                parsed = json.loads(text[json_start:json_end + 1])
-                if isinstance(parsed, list):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-
-    raise ValueError("无法从 LLM 响应中解析引物设计结果")
+    return _parse_designs_from_text(response.text)
 
 
 async def design_primers(
@@ -541,21 +655,42 @@ async def _call_llm_api_text_mode(
     @param llm_config - LLM 配置字典
     @returns 原始引物设计方案列表
     """
-    import re
-
     json_system = system_prompt + (
-        "\n\nIMPORTANT: You MUST respond with a valid JSON array only. "
-        "Do NOT use markdown code fences, do NOT add any explanation text."
+        "\n\nIMPORTANT: You MUST respond with a valid JSON object only. "
+        "The JSON object must have a top-level key named \"designs\" whose "
+        "value is an array. Do NOT use markdown code fences and do NOT add "
+        "any explanation text."
     )
 
     json_user_prompt = user_prompt.replace(
         "Call the submit_primer_designs tool with your results.",
-        "Return your results as a JSON array. Each element must have these keys:\n"
+        "Return your results as a JSON object with this shape:\n"
+        "{\"designs\": [...]}.\n"
+        "Each array element must have these keys:\n"
         "name, forward_primer_name, forward_primer_seq, reverse_primer_name, "
         "reverse_primer_seq, probe_name, probe_seq, probe_label, "
         "amplicon_length (integer), design_rationale, score (float 0-1).\n\n"
-        "Output ONLY the JSON array, no markdown fences, no other text.",
+        "Output ONLY the JSON object, no markdown fences, no other text.",
     )
+
+    try:
+        response = await chat_completion(
+            provider=llm_config["provider"],
+            base_url=llm_config["base_url"],
+            api_key=llm_config["api_key"],
+            model=llm_config["model_name"],
+            system_prompt=json_system,
+            user_prompt=json_user_prompt,
+            response_format={"type": "json_object"},
+        )
+        parsed = _parse_designs_from_text(response.text)
+        logger.info("json_object 模式成功解析 %d 个设计方案", len(parsed))
+        return parsed
+    except Exception as json_object_err:
+        logger.warning(
+            "json_object 模式失败 (%s), 回退到宽松文本 JSON 模式",
+            str(json_object_err),
+        )
 
     response = await chat_completion(
         provider=llm_config["provider"],
@@ -568,46 +703,10 @@ async def _call_llm_api_text_mode(
 
     text = response.text.strip()
     logger.info(
-        "纯文本模式 LLM 响应长度=%d, 前500字符: %s",
+        "宽松文本模式 LLM 响应长度=%d, 前500字符: %s",
         len(text),
         text[:500] if text else "(empty)",
     )
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-
-    json_start = text.find("[")
-    json_end = text.rfind("]")
-
-    if json_start != -1 and json_end == -1:
-        logger.warning("JSON 响应被截断, 尝试修复: 补全缺失的括号")
-        truncated = text[json_start:]
-        open_braces = truncated.count("{") - truncated.count("}")
-        truncated += "}" * open_braces + "]"
-        try:
-            parsed = json.loads(truncated)
-            if isinstance(parsed, list) and len(parsed) > 0:
-                logger.warning("截断 JSON 修复成功, 恢复 %d 个设计方案", len(parsed))
-                return parsed
-        except json.JSONDecodeError:
-            last_complete = truncated.rfind("},")
-            if last_complete != -1:
-                try:
-                    partial = json.loads(truncated[:last_complete + 1] + "]")
-                    if isinstance(partial, list) and len(partial) > 0:
-                        logger.warning(
-                            "截断 JSON 部分恢复, 得到 %d 个完整方案",
-                            len(partial),
-                        )
-                        return partial
-                except json.JSONDecodeError:
-                    pass
-
-    if json_start == -1 or json_end == -1:
-        raise ValueError("LLM 纯文本模式未返回有效 JSON 数组")
-
-    parsed = json.loads(text[json_start:json_end + 1])
-    if not isinstance(parsed, list):
-        raise ValueError("LLM 纯文本模式返回的不是 JSON 数组")
-
-    logger.info("纯文本 JSON 模式成功解析 %d 个设计方案", len(parsed))
+    parsed = _parse_designs_from_text(text)
+    logger.info("宽松文本 JSON 模式成功解析 %d 个设计方案", len(parsed))
     return parsed

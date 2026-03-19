@@ -1,0 +1,18 @@
+[Unit]
+Description=MoleAI Backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mole
+Group=mole
+WorkingDirectory=/home/mole/MoleAI/backend
+Environment=HOME=/home/mole
+Environment=PATH=/home/mole/moleai-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/home/mole/moleai-runtime/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

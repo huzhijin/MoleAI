@@ -173,12 +173,15 @@ function FetchSection({
             <Label htmlFor="pathogen-input">病原体名称</Label>
             <Input
               id="pathogen-input"
-              placeholder="例如: SARS-CoV-2"
+              placeholder="例如: 大肠杆菌 或 Escherichia coli"
               value={form.pathogen}
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, pathogen: e.target.value }))
               }
             />
+            <p className="text-xs text-muted-foreground">
+              支持常见中文病原体名自动转换，但更推荐标准英文学名
+            </p>
           </div>
 
           <div className="space-y-2">

@@ -28,6 +28,26 @@ INSTRUMENT_UNKNOWN = "unknown"
 ParsedRow = dict[str, str | float | None]
 
 
+def _score_parsed_results(results: list[ParsedRow]) -> tuple[int, int, int]:
+    """为解析结果打分, 优先选择信息更完整的结果集"""
+    non_empty_concentration = 0
+    informative_names = 0
+    for row in results:
+        concentration = str(row.get("concentration", "")).strip()
+        combo = str(row.get("combination_name", "")).strip()
+        sample = str(row.get("sample_name", "")).strip()
+        well = str(row.get("well_position", "")).strip()
+
+        if concentration:
+            non_empty_concentration += 1
+        if combo and combo != well:
+            informative_names += 1
+        if sample and sample != well:
+            informative_names += 1
+
+    return (non_empty_concentration, informative_names, len(results))
+
+
 def parse_qpcr_file(
     file_content: bytes,
     filename: str = "",
@@ -65,12 +85,22 @@ def parse_qpcr_file(
 
     parser = parser_map.get(instrument)
     results: list[ParsedRow] = []
+    generic_results: list[ParsedRow] = []
 
     if parser is not None:
         results = parser(sheets)
+    generic_results = _parse_generic_excel(sheets)
 
-    if not results:
-        results = _parse_generic_excel(sheets)
+    if generic_results:
+        instrument_score = _score_parsed_results(results)
+        generic_score = _score_parsed_results(generic_results)
+        if generic_score > instrument_score:
+            logger.info(
+                "通用解析结果更完整, 使用通用解析: instrument_score=%s, generic_score=%s",
+                instrument_score,
+                generic_score,
+            )
+            results = generic_results
 
     if not results:
         raise ValueError(

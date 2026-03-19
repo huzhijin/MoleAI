@@ -45,6 +45,7 @@ async def chat_completion(
     user_prompt: str,
     tools: list[dict[str, object]] | None = None,
     tool_choice: dict[str, str] | None = None,
+    response_format: dict[str, object] | None = None,
 ) -> LlmResponse:
     """
     统一调用接口，根据 provider 分发到不同协议
@@ -61,10 +62,23 @@ async def chat_completion(
     """
     if provider == PROVIDER_ANTHROPIC:
         return await _call_anthropic(
-            base_url, api_key, model, system_prompt, user_prompt, tools, tool_choice,
+            base_url,
+            api_key,
+            model,
+            system_prompt,
+            user_prompt,
+            tools,
+            tool_choice,
         )
     return await _call_openai_compatible(
-        base_url, api_key, model, system_prompt, user_prompt, tools, tool_choice,
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        user_prompt,
+        tools,
+        tool_choice,
+        response_format,
     )
 
 
@@ -165,6 +179,7 @@ async def _call_openai_compatible(
     user_prompt: str,
     tools: list[dict[str, object]] | None,
     tool_choice: dict[str, str] | None,
+    response_format: dict[str, object] | None,
 ) -> LlmResponse:
     """调用 OpenAI 兼容格式 API (支持 DeepSeek/通义千问/智谱GLM/Kimi 等)"""
     url = base_url.rstrip("/")
@@ -192,6 +207,8 @@ async def _call_openai_compatible(
         openai_tools = _convert_tools_to_openai_format(tools)
         payload["tools"] = openai_tools
         payload["tool_choice"] = _convert_tool_choice_to_openai_format(tool_choice)
+    if response_format:
+        payload["response_format"] = response_format
 
     logger.info("OpenAI-compatible API call, url=%s, model=%s", url, model)
 

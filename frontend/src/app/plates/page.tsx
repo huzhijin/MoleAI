@@ -517,6 +517,8 @@ function InputSection({
   onInputModeChange,
   manualCombinations,
   onManualCombinationsChange,
+  projectPrimerSetCount,
+  isLoadingPrimerSets,
 }: {
   projects: ProjectSummary[];
   isLoadingProjects: boolean;
@@ -532,6 +534,8 @@ function InputSection({
   onInputModeChange: (mode: InputMode) => void;
   manualCombinations: string[];
   onManualCombinationsChange: (values: string[]) => void;
+  projectPrimerSetCount: number;
+  isLoadingPrimerSets: boolean;
 }) {
   const canGenerate =
     concentrations.length > 0 &&
@@ -618,9 +622,18 @@ function InputSection({
         </div>
 
         {inputMode === "project" && (
-          <p className="text-xs text-muted-foreground">
-            从已选项目中读取引物组合; 若项目下无引物, 请先在引物设计页面完成设计, 或切换到手动输入模式
-          </p>
+          <div className="space-y-1">
+            <p className="text-xs text-muted-foreground">
+              从已选项目中读取引物组合; 若项目下无引物, 请先在引物设计页面完成设计, 或切换到手动输入模式
+            </p>
+            {selectedProjectId && (
+              <p className="text-xs text-muted-foreground">
+                {isLoadingPrimerSets
+                  ? "正在加载项目引物组合..."
+                  : `当前项目可用于布板的引物组合: ${projectPrimerSetCount} 套`}
+              </p>
+            )}
+          </div>
         )}
       </CardContent>
     </Card>
@@ -672,11 +685,19 @@ export default function PlatesPage() {
   const [replicates, setReplicates] = useState(1);
   const [plateDetail, setPlateDetail] = useState<PlateDetail | null>(null);
   const [showExport, setShowExport] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   const { data: projects = [], isLoading: isLoadingProjects } = useQuery({
     queryKey: ["projects"],
     queryFn: () => api.projects.list(),
   });
+
+  const projectPrimerSetsQuery = useQuery({
+    queryKey: ["primer-sets", selectedProjectId],
+    queryFn: () => api.design.list(selectedProjectId),
+    enabled: inputMode === "project" && selectedProjectId !== "",
+  });
+  const projectPrimerSetCount = projectPrimerSetsQuery.data?.length ?? 0;
 
   const generateMutation = useMutation({
     mutationFn: (params: { projectId: string; manual?: string[] }) =>
@@ -688,21 +709,80 @@ export default function PlatesPage() {
     onSuccess: (data) => {
       setPlateDetail(data);
       setShowExport(false);
+      setValidationError(null);
     },
   });
 
+  const clearErrors = useCallback(() => {
+    setValidationError(null);
+    generateMutation.reset();
+  }, [generateMutation]);
+
+  const handleProjectChange = useCallback((value: string) => {
+    clearErrors();
+    setSelectedProjectId(value);
+  }, [clearErrors]);
+
+  const handleInputModeChange = useCallback((mode: InputMode) => {
+    clearErrors();
+    setInputMode(mode);
+  }, [clearErrors]);
+
+  const handleConcentrationsChange = useCallback((values: string[]) => {
+    clearErrors();
+    setConcentrations(values);
+  }, [clearErrors]);
+
+  const handleReplicatesChange = useCallback((value: number) => {
+    clearErrors();
+    setReplicates(value);
+  }, [clearErrors]);
+
+  const handleManualCombinationsChange = useCallback((values: string[]) => {
+    clearErrors();
+    setManualCombinations(values);
+  }, [clearErrors]);
+
   const handleGenerate = useCallback(() => {
-    if (!selectedProjectId) return;
+    if (!selectedProjectId) {
+      setValidationError("请选择项目。");
+      return;
+    }
+    if (concentrations.length === 0) {
+      setValidationError("请至少选择一个浓度梯度。");
+      return;
+    }
     if (inputMode === "manual") {
-      if (manualCombinations.length === 0) return;
+      if (manualCombinations.length === 0) {
+        setValidationError("手动模式下请至少添加一个组合名称。");
+        return;
+      }
+      setValidationError(null);
       generateMutation.mutate({
         projectId: selectedProjectId,
         manual: manualCombinations,
       });
     } else {
+      if (projectPrimerSetsQuery.isLoading) {
+        setValidationError("正在加载项目引物组合，请稍后再试。");
+        return;
+      }
+      if (projectPrimerSetCount < 1) {
+        setValidationError("该项目暂无引物组合，请先在引物设计页面完成设计。");
+        return;
+      }
+      setValidationError(null);
       generateMutation.mutate({ projectId: selectedProjectId });
     }
-  }, [inputMode, selectedProjectId, manualCombinations, generateMutation]);
+  }, [
+    concentrations.length,
+    generateMutation,
+    inputMode,
+    manualCombinations,
+    projectPrimerSetCount,
+    projectPrimerSetsQuery.isLoading,
+    selectedProjectId,
+  ]);
 
   const colorMap = useMemo(() => {
     if (!plateDetail) {
@@ -719,18 +799,28 @@ export default function PlatesPage() {
         projects={projects}
         isLoadingProjects={isLoadingProjects}
         selectedProjectId={selectedProjectId}
-        onProjectChange={setSelectedProjectId}
+        onProjectChange={handleProjectChange}
         concentrations={concentrations}
-        onConcentrationsChange={setConcentrations}
+        onConcentrationsChange={handleConcentrationsChange}
         replicates={replicates}
-        onReplicatesChange={setReplicates}
+        onReplicatesChange={handleReplicatesChange}
         onGenerate={handleGenerate}
         isGenerating={generateMutation.isPending}
         inputMode={inputMode}
-        onInputModeChange={setInputMode}
+        onInputModeChange={handleInputModeChange}
         manualCombinations={manualCombinations}
-        onManualCombinationsChange={setManualCombinations}
+        onManualCombinationsChange={handleManualCombinationsChange}
+        projectPrimerSetCount={projectPrimerSetCount}
+        isLoadingPrimerSets={projectPrimerSetsQuery.isLoading}
       />
+
+      {validationError && (
+        <Card className="border-destructive">
+          <CardContent className="pt-6">
+            <p className="text-sm text-destructive">{validationError}</p>
+          </CardContent>
+        </Card>
+      )}
 
       {generateMutation.isError && (
         <Card className="border-destructive">

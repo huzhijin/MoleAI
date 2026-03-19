@@ -1,0 +1,18 @@
+[Unit]
+Description=MoleAI Frontend
+After=network-online.target moleai-backend.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mole
+Group=mole
+WorkingDirectory=/home/mole/MoleAI/frontend
+Environment=HOME=/home/mole
+Environment=PATH=/home/mole/moleai-runtime/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash -lc 'PATH=/home/mole/moleai-runtime/bin:$PATH pnpm exec next start --hostname 0.0.0.0 --port 3000'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
